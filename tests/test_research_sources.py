@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import urllib.parse
 
 import pytest
 import requests
@@ -36,15 +37,17 @@ def test_library_imports_without_vault_path():
     from scripts.research.lib.sources.openalex import OpenAlexSource
     from scripts.research.lib.sources.reddit import RedditSource
     from scripts.research.lib.sources.semantic_scholar import SemanticScholarSource
+    from scripts.research.lib.sources.specstream import SpecStreamSource
     from scripts.research.lib.sources.tavily import TavilySource
     from scripts.research.lib.sources.wikipedia import WikipediaSource
 
     names = {
         ArxivSource.name, CrossRefSource.name, DevToSource.name, DuckDuckGoSource.name,
         HackerNewsSource.name, KeenableSource.name, LobstersSource.name, OpenAlexSource.name,
-        RedditSource.name, SemanticScholarSource.name, TavilySource.name, WikipediaSource.name,
+        RedditSource.name, SemanticScholarSource.name, SpecStreamSource.name, TavilySource.name,
+        WikipediaSource.name,
     }
-    assert len(names) == 12  # all source names distinct
+    assert len(names) == 13  # all source names distinct
 
 
 def test_result_json_roundtrip():
@@ -443,6 +446,209 @@ def test_keenable_failure_is_reported_through_the_aggregator(monkeypatch, tmp_pa
     assert out["stats"]["sources_succeeded"] == 0
     assert any(w.startswith("keenable:") and "429" in w for w in out["warnings"])
     assert not cache._key("keenable", "topic").exists()
+
+
+class _SpecStreamWire(requests.adapters.BaseAdapter):
+    """Stand-in for api.specstream.ai, mounted on the source's real toolkit
+    session: it records each prepared request and answers with a canned status
+    and JSON body, so nothing leaves the machine."""
+
+    def __init__(self, status=200, body=None):
+        super().__init__()
+        self.status = status
+        self.body = {"data": {"sources": []}} if body is None else body
+        self.sent = []
+
+    def send(self, request, **kwargs):
+        self.sent.append((request, kwargs))
+        resp = requests.Response()
+        resp.status_code = self.status
+        resp.reason = "OK" if self.status == 200 else "Payment Required"
+        resp._content = json.dumps(self.body).encode()
+        resp.headers["Content-Type"] = "application/json"
+        resp.url = request.url
+        resp.request = request
+        return resp
+
+    def close(self):
+        pass
+
+
+def _specstream(monkeypatch, tmp_path, wire, email=None):
+    """An opted-in, keyed SpecStreamSource on the real toolkit session with
+    the fake wire mounted, an isolated disk cache and fresh source config."""
+    from scripts.research.lib.sources.specstream import SpecStreamSource
+
+    monkeypatch.setenv("RESEARCH_SPECSTREAM", "1")
+    monkeypatch.setenv("SPECSTREAM_API_KEY", "ss-test-key")
+    if email:
+        monkeypatch.setenv("RESEARCH_CONTACT_EMAIL", email)
+    else:
+        monkeypatch.delenv("RESEARCH_CONTACT_EMAIL", raising=False)
+    monkeypatch.delenv("RESEARCH_CACHE_TTL_HOURS", raising=False)
+    monkeypatch.setattr(source_config, "_CACHE", None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    src = SpecStreamSource()
+    src._session.mount("https://", wire)
+    return src
+
+
+def test_specstream_requires_opt_in_and_key(monkeypatch):
+    """The constructor refuses unless RESEARCH_SPECSTREAM=1 and
+    SPECSTREAM_API_KEY are both set. The key alone does not switch it on."""
+    from scripts.research.lib.sources.specstream import SpecStreamSource
+
+    monkeypatch.delenv("RESEARCH_SPECSTREAM", raising=False)
+    monkeypatch.setenv("SPECSTREAM_API_KEY", "ss-test-key")
+    with pytest.raises(RuntimeError):
+        SpecStreamSource()
+    for value in ("", "0"):
+        monkeypatch.setenv("RESEARCH_SPECSTREAM", value)
+        with pytest.raises(RuntimeError):
+            SpecStreamSource()
+
+    monkeypatch.setenv("RESEARCH_SPECSTREAM", "1")
+    monkeypatch.delenv("SPECSTREAM_API_KEY", raising=False)
+    with pytest.raises(RuntimeError):
+        SpecStreamSource()
+
+
+def test_free_sources_gate_specstream_on_env_and_key(monkeypatch):
+    """SpecStream joins the free-mode pool only with RESEARCH_SPECSTREAM=1 and a
+    key, never on either one alone, and stays out of academic mode."""
+    from scripts.research import research
+
+    def pool(academic=False):
+        return {type(s).__name__ for s in research._free_sources(academic=academic)}
+
+    monkeypatch.delenv("RESEARCH_SPECSTREAM", raising=False)
+    monkeypatch.setenv("SPECSTREAM_API_KEY", "ss-test-key")
+    assert "SpecStreamSource" not in pool()
+
+    monkeypatch.setenv("RESEARCH_SPECSTREAM", "0")
+    assert "SpecStreamSource" not in pool()
+
+    monkeypatch.setenv("RESEARCH_SPECSTREAM", "1")
+    monkeypatch.delenv("SPECSTREAM_API_KEY", raising=False)
+    assert "SpecStreamSource" not in pool()  # flag without a key: skipped, no crash
+
+    monkeypatch.setenv("SPECSTREAM_API_KEY", "ss-test-key")
+    assert "SpecStreamSource" in pool()
+    assert "SpecStreamSource" not in pool(academic=True)
+
+
+def test_specstream_source_search(monkeypatch, tmp_path):
+    """The source sends one GET with q, num and speed=fast, the key in a Bearer
+    header and a bare User-Agent without RESEARCH_CONTACT_EMAIL. Results come
+    from data.sources: rows without a URL are dropped, an empty snippet falls
+    back to the joined highlights, and published becomes posted_at."""
+    wire = _SpecStreamWire(body={
+        "data": {
+            "sources": [
+                {"title": "First", "url": "https://example.com/a", "snippet": "A snippet",
+                 "published": "2026-11-20", "highlights": ["ignored"]},
+                {"title": "Second", "url": "https://example.com/b", "snippet": "",
+                 "published": None, "highlights": ["one", "two"]},
+                {"title": "dropped", "url": "", "snippet": "no url"},
+            ]
+        }
+    })
+    src = _specstream(monkeypatch, tmp_path, wire, email="me@x.io")
+    assert src._session.headers["User-Agent"].endswith("(mailto:me@x.io)")
+
+    results = src.search("test query", n=5)
+
+    assert [(r.source, r.title, r.url, r.snippet, r.posted_at) for r in results] == [
+        ("specstream", "First", "https://example.com/a", "A snippet", "2026-11-20"),
+        ("specstream", "Second", "https://example.com/b", "one two", None),
+    ]
+    assert len(wire.sent) == 1
+    request, kwargs = wire.sent[0]
+    url = urllib.parse.urlsplit(request.url)
+    assert (request.method, url.scheme, url.netloc, url.path) == (
+        "GET", "https", "api.specstream.ai", "/v1/web-search",
+    )
+    assert urllib.parse.parse_qs(url.query) == {
+        "q": ["test query"], "num": ["5"], "speed": ["fast"],
+    }
+    assert request.headers["Authorization"] == "Bearer ss-test-key"
+    assert request.headers["User-Agent"] == http.USER_AGENT_BASE
+    assert not any("me@x.io" in value for value in request.headers.values())
+    assert "ss-test-key" not in request.url
+    assert kwargs["timeout"] == http.DEFAULT_TIMEOUT
+
+
+def test_specstream_ignores_top_level_sources(monkeypatch, tmp_path):
+    """Results live under data.sources. A top-level sources list is not the
+    API's shape and must not be read."""
+    wire = _SpecStreamWire(body={"sources": [{"title": "t", "url": "https://x.y"}]})
+    src = _specstream(monkeypatch, tmp_path, wire)
+
+    assert src.search("q", n=5) == []
+
+
+def test_specstream_caps_result_count(monkeypatch, tmp_path):
+    """num is capped at 20 per request, whatever the pool asks for."""
+    wire = _SpecStreamWire()
+    src = _specstream(monkeypatch, tmp_path, wire)
+
+    src.search("q", n=50)
+
+    request, _ = wire.sent[0]
+    assert urllib.parse.parse_qs(urllib.parse.urlsplit(request.url).query)["num"] == ["20"]
+
+
+def test_specstream_snippet_is_collapsed_and_capped(monkeypatch, tmp_path):
+    """Long page text is collapsed to one line and capped to a preview, so
+    the aggregated JSON stays the same size it is for every other source."""
+    from scripts.research.lib.sources.specstream import MAX_SNIPPET_CHARS
+
+    long_text = "word\n\n" * MAX_SNIPPET_CHARS
+    wire = _SpecStreamWire(body={"data": {"sources": [
+        {"title": "t", "url": "https://x.y", "snippet": long_text},
+    ]}})
+    src = _specstream(monkeypatch, tmp_path, wire)
+
+    snippet = src.search("q", n=1)[0].snippet
+    assert snippet is not None
+    assert len(snippet) <= MAX_SNIPPET_CHARS
+    assert "\n" not in snippet
+
+
+def test_specstream_results_use_the_shared_cache(monkeypatch, tmp_path):
+    """A repeated query is answered from the shared on-disk cache with no
+    second request."""
+    wire = _SpecStreamWire(body={"data": {"sources": [
+        {"title": "t", "url": "https://x.y", "snippet": "s"},
+    ]}})
+    src = _specstream(monkeypatch, tmp_path, wire)
+
+    first = src.search("rust async", n=5)
+    second = src.search("rust async", n=5)
+
+    assert len(wire.sent) == 1
+    assert first == second
+    assert cache._key("specstream", "rust async").exists()
+
+
+def test_specstream_failure_is_reported_through_the_aggregator(monkeypatch, tmp_path):
+    """An API error surfaces as an aggregator warning carrying the status and
+    the API's own error.message. The run does not crash, nothing is cached,
+    and the key never appears in the warning."""
+    wire = _SpecStreamWire(status=402, body={
+        "error": {"code": "insufficient_credit", "message": "Out of credit", "details": {}},
+    })
+    src = _specstream(monkeypatch, tmp_path, wire)
+
+    out = aggregate("topic", [src], n_per_source=5, timeout=10)
+
+    assert out["stats"]["sources_attempted"] == 1
+    assert out["stats"]["sources_succeeded"] == 0
+    assert "specstream: HTTP 402: Out of credit" in out["warnings"]
+    assert not any("ss-test-key" in w for w in out["warnings"])
+    assert not cache._key("specstream", "topic").exists()
 
 
 def test_usage_ledger_is_fail_soft(monkeypatch, tmp_path, capsys):

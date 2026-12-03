@@ -109,6 +109,17 @@ def _free_sources(academic: bool):
 
         sources.append(KeenableSource())
 
+    # SpecStream is keyed and paid, so it needs both RESEARCH_SPECSTREAM=1 and
+    # SPECSTREAM_API_KEY. Either one alone means it never runs and makes no
+    # request; the key alone never switches it on.
+    if (
+        os.environ.get("RESEARCH_SPECSTREAM", "").strip() == "1"
+        and os.environ.get("SPECSTREAM_API_KEY", "").strip()
+    ):
+        from .lib.sources.specstream import SpecStreamSource
+
+        sources.append(SpecStreamSource())
+
     return sources
 
 
